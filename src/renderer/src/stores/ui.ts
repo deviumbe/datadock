@@ -13,7 +13,6 @@ export interface ConfirmOpts {
 export const useUi = defineStore('ui', () => {
   const sidebarCollapsed = ref(false)
   const tablesCollapsed = ref(false)
-  const autoCollapsedOnce = ref(false)
 
   // User-resizable panel widths (persisted). Clamped to sane ranges on set.
   const num = (key: string, fallback: number): number => {
@@ -112,13 +111,6 @@ export const useUi = defineStore('ui', () => {
   function toggleTables(): void {
     tablesCollapsed.value = !tablesCollapsed.value
   }
-  /** Collapse the project sidebar the first time a connection opens. */
-  function autoCollapseOnConnect(): void {
-    if (!autoCollapsedOnce.value) {
-      sidebarCollapsed.value = true
-      autoCollapsedOnce.value = true
-    }
-  }
 
   return {
     sidebarCollapsed,
@@ -157,7 +149,6 @@ export const useUi = defineStore('ui', () => {
     theme,
     toggleTheme,
     toggleSidebar,
-    toggleTables,
-    autoCollapseOnConnect
+    toggleTables
   }
 })

@@ -267,14 +267,6 @@ onMounted(() => {
 })
 onBeforeUnmount(() => unsubscribe?.())
 
-// Collapse the project sidebar the first time a connection successfully opens.
-watch(
-  () => (ws.activeConnectionId ? ws.connStates[ws.activeConnectionId] : null),
-  (state) => {
-    if (state === 'connected') ui.autoCollapseOnConnect()
-  }
-)
-
 // ---- connection modal -------------------------------------------------------
 const connModal = ref(false)
 const connEnvId = ref('')
