@@ -18,6 +18,7 @@
     "typecheck:web": "vue-tsc --noEmit -p tsconfig.web.json --composite false",
     "typecheck": "npm run typecheck:node && npm run typecheck:web",
     "gen:icons": "node scripts/gen-icons.mjs",
+    "gen:logo": "electron scripts/gen-logo.mjs",
     "rebuild": "CXXFLAGS=\"-isystem $(xcrun --show-sdk-path)/usr/include/c++/v1\" CFLAGS=\"-isystem $(xcrun --show-sdk-path)/usr/include/c++/v1\" electron-rebuild -f --only better-sqlite3",
     "postinstall": "npm run rebuild || true",
     "dist": "npm run build && electron-builder",
