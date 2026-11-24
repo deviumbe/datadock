@@ -51,6 +51,7 @@ async function finalize(finalPath: string, write: (tmp: string) => Promise<void>
 }
 import type { MaskConfig } from '@shared/mask'
 import { applyMasks, tableMasks } from './mask'
+import { SqlSplitter } from './sqlSplitter'
 import { findCloneTools, nativeClone, nativeDump, killNativeChildren } from './nativeClone'
 import { getAdapter } from '../db'
 
@@ -421,7 +422,7 @@ export async function transferDatabase(
   // transfers need our JS masker, so those fall back to the streaming path.
   const tools = maskConfig ? null : await findCloneTools(sqlDialect(source.config.driver))
   if (tools && included.length > 0) {
-    await nativeClone(
+    const errors = await nativeClone(
       tools,
       source.config,
       target.config,
@@ -436,7 +437,7 @@ export async function transferDatabase(
       signal,
       opId
     )
-    return { tableCount: included.length, statements: 0, errors: [] }
+    return { tableCount: included.length, statements: 0, errors }
   }
 
   const tmp = join(tmpdir(), `datadock-transfer-${Date.now()}.sql`)
@@ -570,106 +571,6 @@ export async function pickFolder(): Promise<FileResult> {
 }
 
 // ---- import -----------------------------------------------------------------
-
-/**
- * Incremental SQL statement splitter. Fed file chunks, it emits complete
- * statements as their terminating `;` is seen — so we never hold the whole
- * (potentially multi-GB) script in memory. Respects quotes, line (`--`) and
- * block comments across chunk boundaries by carrying the last LOOKAHEAD chars
- * into the next chunk.
- *
- * In MySQL mode a backslash escapes the next char inside a string (dumps write
- * `\'` for a quote), backticks quote identifiers, and versioned comments
- * (`/*!40014 SET FOREIGN_KEY_CHECKS=0 *\/`) are kept: the server executes them.
- */
-const LOOKAHEAD = 2
-
-class SqlSplitter {
-  private buf = ''
-  private carry = ''
-  private inSingle = false
-  private inDouble = false
-  private inBacktick = false
-  private inLine = false
-  private inBlock = false
-  private skipNext = false
-  private escaped = false
-
-  constructor(private readonly mysql = false) {}
-
-  private process(s: string, hasMore: boolean): string[] {
-    const out: string[] = []
-    const end = hasMore ? Math.max(0, s.length - LOOKAHEAD) : s.length
-    for (let i = 0; i < end; i++) {
-      const ch = s[i]
-      const next = s[i + 1]
-      if (this.skipNext) {
-        this.skipNext = false
-        continue
-      }
-      if (this.escaped) {
-        this.escaped = false
-        this.buf += ch
-        continue
-      }
-      if (this.inLine) {
-        if (ch === '\n') this.inLine = false
-        continue
-      }
-      if (this.inBlock) {
-        if (ch === '*' && next === '/') {
-          this.inBlock = false
-          this.skipNext = true
-        }
-        continue
-      }
-      const quoted = this.inSingle || this.inDouble || this.inBacktick
-      if (!quoted) {
-        if (ch === '-' && next === '-') {
-          this.inLine = true
-          continue
-        }
-        if (ch === '/' && next === '*' && !(this.mysql && s[i + 2] === '!')) {
-          this.inBlock = true
-          this.skipNext = true
-          continue
-        }
-      }
-      if (this.mysql && ch === '\\' && (this.inSingle || this.inDouble)) {
-        this.escaped = true
-      } else if (ch === "'" && !this.inDouble && !this.inBacktick) {
-        this.inSingle = !this.inSingle
-      } else if (ch === '"' && !this.inSingle && !this.inBacktick) {
-        this.inDouble = !this.inDouble
-      } else if (this.mysql && ch === '`' && !this.inSingle && !this.inDouble) {
-        this.inBacktick = !this.inBacktick
-      }
-
-      if (ch === ';' && !quoted) {
-        const t = this.buf.trim()
-        if (t) out.push(t)
-        this.buf = ''
-      } else {
-        this.buf += ch
-      }
-    }
-    this.carry = hasMore ? s.slice(end) : ''
-    return out
-  }
-
-  feed(chunk: string): string[] {
-    return this.process(this.carry + chunk, true)
-  }
-
-  /** Flush the trailing buffer (a final statement without a `;`). */
-  end(): string[] {
-    const out = this.process(this.carry, false)
-    const t = this.buf.trim()
-    if (t) out.push(t)
-    this.buf = ''
-    return out
-  }
-}
 
 /**
  * Stream a .sql file and execute each statement as it completes. Progress is

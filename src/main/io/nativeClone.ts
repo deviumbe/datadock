@@ -8,8 +8,11 @@ import { writeFile, unlink, stat, access } from 'fs/promises'
 import { constants } from 'fs'
 import { tmpdir } from 'os'
 import { join, delimiter } from 'path'
+import mysql from 'mysql2/promise'
 import type { ConnectionConfig, IoProgress, SqlDialect } from '@shared/types'
 import { sqlDialect } from '@shared/types'
+import { mysqlConnectOpts } from '../db/mysql'
+import { SqlSplitter } from './sqlSplitter'
 
 type ProgressFn = (p: Omit<IoProgress, 'opId'>) => void
 
@@ -207,6 +210,9 @@ async function runRestore(
       stderr += c.toString()
     })
     const finish = (): void => {
+      // A client that exits early leaves the file still reading; its 'end' would
+      // start the apply timer after this cleanup and never stop it.
+      input.destroy()
       if (applyTimer) clearInterval(applyTimer)
       untrack()
       o.signal?.removeEventListener('abort', onAbort)
@@ -222,6 +228,70 @@ async function runRestore(
       else reject(new Error(`Restore failed (exit ${code}): ${stderr.trim().slice(0, 600)}`))
     })
   })
+}
+
+/**
+ * MySQL 9+ clients dropped mysql_native_password, so they can't log in to
+ * accounts (or MariaDB servers) that use it. It fails at login, before any
+ * statement has run, so the same dump can safely be restored another way.
+ */
+function isNativePasswordUnsupported(e: unknown): boolean {
+  return e instanceof Error && e.message.includes("'mysql_native_password' cannot be loaded")
+}
+
+/**
+ * Restore a MySQL dump through mysql2, which still speaks every auth plugin. Uses
+ * its own connection: the dump changes session state (FK checks, table locks)
+ * that must not leak into the user's connection if it stops halfway.
+ */
+async function runDriverRestore(o: {
+  target: ConnectionConfig
+  inFile: string
+  label: string
+  continueOnError: boolean
+  onProgress?: ProgressFn
+  signal?: AbortSignal
+}): Promise<string[]> {
+  const { size } = await stat(o.inFile)
+  if (o.signal?.aborted) throw new Error('Canceled')
+  const conn = await mysql.createConnection(mysqlConnectOpts(o.target))
+  conn.on('error', () => undefined)
+  const onAbort = (): void => conn.destroy()
+  o.signal?.addEventListener('abort', onAbort)
+
+  const errors: string[] = []
+  const run = async (stmt: string): Promise<void> => {
+    if (o.signal?.aborted) throw new Error('Canceled')
+    try {
+      await conn.query(stmt)
+    } catch (e) {
+      if (o.signal?.aborted) throw new Error('Canceled')
+      const msg = `${e instanceof Error ? e.message : String(e)} — near: ${stmt.slice(0, 60)}…`
+      const connectionLost = (e as { fatal?: boolean }).fatal === true
+      if (!o.continueOnError || connectionLost) throw new Error(`Restore failed: ${msg}`)
+      errors.push(msg)
+    }
+  }
+
+  try {
+    const splitter = new SqlSplitter(true)
+    let bytes = 0
+    let lastEmit = 0
+    for await (const chunk of createReadStream(o.inFile, { encoding: 'utf-8', highWaterMark: 1 << 20 })) {
+      bytes += Buffer.byteLength(chunk as string, 'utf-8')
+      for (const stmt of splitter.feed(chunk as string)) await run(stmt)
+      const now = Date.now()
+      if (o.onProgress && now - lastEmit > 200) {
+        lastEmit = now
+        o.onProgress({ phase: 'import', label: o.label, current: bytes, total: size })
+      }
+    }
+    for (const stmt of splitter.end()) await run(stmt)
+    return errors
+  } finally {
+    o.signal?.removeEventListener('abort', onAbort)
+    conn.destroy()
+  }
 }
 
 interface DumpInvocation {
@@ -245,7 +315,9 @@ async function buildDump(tools: CloneTools, source: ConnectionConfig, spec: Clon
       port(source),
       '--single-transaction',
       '--quick',
-      '--no-tablespaces'
+      '--no-tablespaces',
+      // Our own importer reads dumps as UTF-8, which would corrupt raw binary.
+      '--hex-blob'
     ]
     if (source.ssl) args.push('--ssl-mode=REQUIRED')
     if (spec.mode === 'merge') args.push('--skip-add-drop-table')
@@ -288,6 +360,7 @@ export async function nativeDump(
 /**
  * Clone `source` into `target` using native CLIs. Both configs must be the
  * fully-resolved (decrypted, tunnel-rewritten) configs the adapters hold.
+ * Returns the statements that failed, when those are individually known.
  */
 export async function nativeClone(
   tools: CloneTools,
@@ -297,7 +370,7 @@ export async function nativeClone(
   onProgress?: ProgressFn,
   signal?: AbortSignal,
   opId?: string
-): Promise<void> {
+): Promise<string[]> {
   const tmpFile = join(tmpdir(), `datadock-clone-${Date.now()}.sql`)
   const cleanup: string[] = [tmpFile]
   try {
@@ -310,13 +383,27 @@ export async function nativeClone(
       if (target.ssl) args.push('--ssl-mode=REQUIRED')
       if (spec.mode === 'merge') args.push('--force')
       args.push(target.database ?? '')
-      await runRestore({ bin: tools.restore, args, env: process.env, inFile: tmpFile, label: `Restoring into ${target.name}`, onProgress, signal, opId })
+      const label = `Restoring into ${target.name}`
+      try {
+        await runRestore({ bin: tools.restore, args, env: process.env, inFile: tmpFile, label, onProgress, signal, opId })
+      } catch (e) {
+        if (!isNativePasswordUnsupported(e)) throw e
+        return await runDriverRestore({
+          target,
+          inFile: tmpFile,
+          label,
+          continueOnError: spec.mode === 'merge',
+          onProgress,
+          signal
+        })
+      }
     } else {
       const env: NodeJS.ProcessEnv = { ...process.env, PGPASSWORD: target.password ?? '' }
       if (target.ssl) env.PGSSLMODE = 'require'
       const args = ['-h', host(target), '-p', port(target), '-U', target.user ?? '', '-d', target.database ?? '', '-v', 'ON_ERROR_STOP=0']
       await runRestore({ bin: tools.restore, args, env, inFile: tmpFile, label: `Restoring into ${target.name}`, onProgress, signal, opId })
     }
+    return []
   } finally {
     for (const f of cleanup) await unlink(f).catch(() => undefined)
   }

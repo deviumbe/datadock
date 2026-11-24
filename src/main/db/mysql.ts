@@ -22,28 +22,28 @@ import type { ErModel, ReplicaLink, ReplicationStatus, SchemaSnapshot } from '@s
 
 const q = (ident: string): string => `\`${ident.replace(/`/g, '``')}\``
 
+export function mysqlConnectOpts(config: ConnectionConfig): mysql.ConnectionOptions {
+  return {
+    host: config.host,
+    port: config.port ?? 3306,
+    database: config.database || undefined,
+    user: config.user,
+    password: config.password,
+    ssl: config.ssl ? { rejectUnauthorized: false } : undefined,
+    dateStrings: true,
+    connectTimeout: 10_000,
+    multipleStatements: false
+  }
+}
+
 export class MySQLAdapter implements DbAdapter {
   private conn?: mysql.Connection
   // Number of queries currently executing on the (serialized) connection.
   private inFlight = 0
   constructor(public readonly config: ConnectionConfig) {}
 
-  private connectOpts(): mysql.ConnectionOptions {
-    return {
-      host: this.config.host,
-      port: this.config.port ?? 3306,
-      database: this.config.database || undefined,
-      user: this.config.user,
-      password: this.config.password,
-      ssl: this.config.ssl ? { rejectUnauthorized: false } : undefined,
-      dateStrings: true,
-      connectTimeout: 10_000,
-      multipleStatements: false
-    }
-  }
-
   async test(): Promise<void> {
-    const conn = await mysql.createConnection(this.connectOpts())
+    const conn = await mysql.createConnection(mysqlConnectOpts(this.config))
     try {
       await conn.ping()
     } finally {
@@ -54,7 +54,7 @@ export class MySQLAdapter implements DbAdapter {
   onConnectionLost?: (err: Error) => void
 
   async connect(): Promise<void> {
-    this.conn = await mysql.createConnection(this.connectOpts())
+    this.conn = await mysql.createConnection(mysqlConnectOpts(this.config))
     // A fatal socket error (server gone, tunnel dropped) surfaces here; without
     // a listener mysql2 throws it as an uncaught error.
     this.conn.on('error', (err: Error) => this.onConnectionLost?.(err))
@@ -234,7 +234,7 @@ export class MySQLAdapter implements DbAdapter {
     // heartbeat ping and any browsing the user does on the source while the clone
     // runs in the background. Interleaving those on a single mysql2 connection
     // desyncs the protocol ("packets out of order") and can balloon memory.
-    let conn = await mysql.createConnection(this.connectOpts())
+    let conn = await mysql.createConnection(mysqlConnectOpts(this.config))
     // mysql2 can retain memory across many queries on a single connection; recycle
     // it every so often during a long dump so accumulated state is released.
     const RECYCLE_PAGES = 200
@@ -275,7 +275,7 @@ export class MySQLAdapter implements DbAdapter {
 
         if (++pageNo % RECYCLE_PAGES === 0) {
           await conn.end().catch(() => undefined)
-          conn = await mysql.createConnection(this.connectOpts())
+          conn = await mysql.createConnection(mysqlConnectOpts(this.config))
         }
       }
     } finally {
@@ -384,7 +384,7 @@ export class MySQLAdapter implements DbAdapter {
     const threadId = this.conn?.threadId
     if (!threadId || this.inFlight === 0) return
     // The connection is busy running the query, so KILL it from a fresh one.
-    const killer = await mysql.createConnection(this.connectOpts())
+    const killer = await mysql.createConnection(mysqlConnectOpts(this.config))
     try {
       await killer.query(`KILL QUERY ${threadId}`)
     } finally {
