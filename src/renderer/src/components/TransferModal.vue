@@ -1,10 +1,14 @@
 <script setup lang="ts">
-import { ref, reactive, computed, shallowRef, onMounted } from 'vue'
+import { ref, reactive, computed, shallowRef, watch, onMounted } from 'vue'
 import Modal from './Modal.vue'
+import Icon from './Icon.vue'
 import AnonymizeStep from './AnonymizeStep.vue'
+import CloneTargetPicker from './CloneTargetPicker.vue'
+import ConnectionIdentity from './ConnectionIdentity.vue'
+import { cloneTargetGroups, placeConnection } from '../lib/cloneTargets'
 import { useWorkspace } from '../stores/workspace'
 import { useTasks } from '../stores/tasks'
-import { isConnectionOpen, isSqlDriver, sqlDialect } from '@shared/types'
+import { isConnectionOpen, sqlDialect } from '@shared/types'
 import type { TableDumpMode, TableDumpSpec, TableInfo, TransferMode } from '@shared/types'
 import { countMasked, type MaskConfig } from '@shared/mask'
 
@@ -34,32 +38,20 @@ onMounted(async () => {
   nativeAvail.value = await window.api.io.nativeAvailable(source.value?.driver ?? '').catch(() => false)
 })
 
-type TargetOption = { id: string; name: string; driver: string; path: string; production?: boolean; readOnly?: boolean }
-
-const targets = computed<TargetOption[]>(() => {
-  const src = source.value
-  if (!src || !isSqlDriver(src.driver)) return []
-  const dialect = sqlDialect(src.driver)
-  const out: TargetOption[] = []
-  for (const p of ws.projects)
-    for (const e of p.environments)
-      for (const c of e.connections) {
-        if (c.id === props.connId) continue
-        if (!isSqlDriver(c.driver) || sqlDialect(c.driver) !== dialect) continue
-        out.push({
-          id: c.id,
-          name: c.name,
-          driver: c.driver,
-          path: `${p.name} / ${e.name}`,
-          production: c.production,
-          readOnly: c.readOnly
-        })
-      }
-  return out
-})
+const placedSource = computed(() => placeConnection(ws.allProjects, props.connId))
+const targetGroups = computed(() => cloneTargetGroups(ws.projects, props.connId, ws.serverDatabases))
 
 const targetId = ref('')
-const target = computed(() => targets.value.find((t) => t.id === targetId.value))
+const placedTarget = computed(() =>
+  targetId.value ? placeConnection(ws.projects, targetId.value) : undefined
+)
+const target = computed(() => placedTarget.value?.conn)
+const picking = ref(true)
+
+function pickTarget(id: string): void {
+  targetId.value = id
+  picking.value = false
+}
 
 const mode = ref<TransferMode>('replace')
 
@@ -68,6 +60,7 @@ const modes = reactive<Record<string, TableDumpMode>>(
 )
 
 const confirmProd = ref(false)
+watch(targetId, () => (confirmProd.value = false))
 
 // shallowRef: keep the emitted config a plain object so it stays
 // structured-cloneable across IPC (a deep ref would wrap it in a Proxy).
@@ -90,7 +83,7 @@ const dataTables = computed(() =>
 )
 
 const blocked = computed(() => {
-  if (!target.value) return 'Choose a target connection.'
+  if (!target.value || picking.value) return 'Choose a target database.'
   if (target.value.readOnly) return 'Target is read-only — transfer is disabled.'
   if (activeCount.value === 0) return 'All tables are set to skip.'
   if (target.value.production && !confirmProd.value)
@@ -139,7 +132,7 @@ function run(): void {
     </p>
     <div v-if="anonymize" class="steps">
       <span class="stp" :class="{ on: step === 'setup' }">1 · Setup</span>
-      <span class="sarrow">→</span>
+      <span class="sarrow"><Icon name="arrowRight" :size="13" /></span>
       <span class="stp" :class="{ on: step === 'mask' }">2 · Anonymize</span>
     </div>
 
@@ -155,23 +148,37 @@ function run(): void {
     <template v-else>
     <div class="route">
       <div class="end">
-        <span class="lbl">Source</span>
-        <span class="cval">{{ source?.name }}</span>
-        <span class="cdrv">{{ source?.driver }}</span>
+        <span class="lbl">From</span>
+        <div v-if="placedSource" class="card"><ConnectionIdentity :placed="placedSource" show-project /></div>
       </div>
-      <span class="arrow">→</span>
+      <span class="arrow"><Icon name="arrowRight" :size="14" /></span>
       <div class="end">
-        <span class="lbl">Target</span>
-        <select v-if="targets.length" class="select" v-model="targetId">
-          <option value="" disabled>Select a connection…</option>
-          <option v-for="t in targets" :key="t.id" :value="t.id">
-            {{ t.name }} · {{ t.path }}{{ t.production ? ' (production)' : '' }}{{ t.readOnly ? ' (read-only)' : '' }}
-          </option>
-        </select>
-        <span v-else class="none">No compatible {{ source ? sqlDialect(source.driver) : '' }} connections</span>
+        <span class="lbl">To</span>
+        <button
+          v-if="placedTarget && !picking"
+          class="card change"
+          :class="{ production: placedTarget.conn.production }"
+          title="Change target"
+          @click="picking = true"
+        >
+          <ConnectionIdentity :placed="placedTarget" show-project />
+          <Icon name="pencil" :size="13" />
+        </button>
+        <div v-else class="card placeholder">
+          {{ targetGroups.length ? 'Choose a target below' : `No other ${source ? sqlDialect(source.driver) : ''} databases in this workspace` }}
+        </div>
       </div>
     </div>
 
+    <CloneTargetPicker
+      v-if="picking && targetGroups.length"
+      :groups="targetGroups"
+      :selected-id="targetId || undefined"
+      @select="pickTarget"
+      @cancel="picking = false"
+    />
+
+    <template v-if="target && !picking">
     <div class="modes">
       <div class="seg">
         <button :class="{ on: mode === 'replace' }" @click="mode = 'replace'">Replace</button>
@@ -190,7 +197,7 @@ function run(): void {
     <div v-if="target?.production" class="prod">
       <label>
         <input type="checkbox" v-model="confirmProd" />
-        I understand <strong>{{ target.name }}</strong> is a production database and want to overwrite it.
+        <span>I understand <strong>{{ target.name }}</strong> is a production database and want to overwrite it.</span>
       </label>
     </div>
 
@@ -230,10 +237,11 @@ function run(): void {
       <template v-else>Using built-in engine (<code>{{ nativeTool }}</code> not found on PATH)</template>
     </div>
     </template>
+    </template>
 
     <template #footer>
       <template v-if="step === 'mask'">
-        <button class="btn" @click="step = 'setup'">← Back</button>
+        <button class="btn" @click="step = 'setup'">Back</button>
         <button class="btn btn-primary" :disabled="!!blocked" :title="blocked" @click="run">
           {{ maskedCount ? `${runLabel} (${maskedCount} masked)` : runLabel }}
         </button>
@@ -246,7 +254,7 @@ function run(): void {
           :disabled="!!blocked"
           :title="blocked"
           @click="step = 'mask'"
-        >Next: anonymize →</button>
+        >Next: anonymize</button>
         <button v-else class="btn btn-primary" :disabled="!!blocked" :title="blocked" @click="run">
           {{ runLabel }}
         </button>
@@ -258,7 +266,7 @@ function run(): void {
 <style scoped>
 .intro {
   margin: 0 0 16px;
-  font-size: 12.5px;
+  font-size: var(--fs-base);
   line-height: 1.5;
   color: var(--text-dim);
 }
@@ -267,14 +275,14 @@ function run(): void {
   align-items: center;
   gap: 8px;
   margin-bottom: 16px;
-  font-size: 12px;
+  font-size: var(--fs-sm);
 }
 .stp {
   color: var(--text-faint);
   font-weight: 600;
 }
 .stp.on {
-  color: var(--accent);
+  color: var(--accent-text);
 }
 .sarrow {
   color: var(--text-faint);
@@ -284,18 +292,18 @@ function run(): void {
   align-items: center;
   gap: 8px;
   margin-top: 14px;
-  font-size: 12.5px;
+  font-size: var(--fs-base);
   color: var(--text-dim);
   cursor: pointer;
 }
 .engine {
   margin-top: 10px;
-  font-size: 11.5px;
+  font-size: var(--fs-sm);
   color: var(--text-faint);
 }
 .engine code {
   font-family: var(--mono);
-  font-size: 11px;
+  font-size: var(--fs-xs);
   background: var(--bg-elevated);
   padding: 1px 5px;
   border-radius: 4px;
@@ -303,7 +311,7 @@ function run(): void {
 .route {
   display: flex;
   align-items: flex-end;
-  gap: 16px;
+  gap: 14px;
   margin-bottom: 16px;
 }
 .end {
@@ -314,30 +322,46 @@ function run(): void {
   min-width: 0;
 }
 .lbl {
-  font-size: 11px;
+  font-size: var(--fs-xs);
   font-weight: 600;
   color: var(--text-faint);
   text-transform: uppercase;
   letter-spacing: 0.04em;
 }
-.cval {
-  font-family: var(--mono);
-  font-size: 13px;
+.card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 52px;
+  padding: 8px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+}
+.card.change {
+  width: 100%;
+  color: var(--text-faint);
+  cursor: pointer;
+  transition: border-color var(--dur-1);
+}
+.card.change:hover {
+  border-color: var(--accent);
   color: var(--text);
 }
-.cdrv {
-  font-size: 11px;
-  color: var(--text-faint);
+.card.change.production {
+  border-color: var(--danger);
+}
+.card.placeholder {
+  border-style: dashed;
+  background: none;
+  font-size: var(--fs-sm);
+  color: var(--text-dim);
 }
 .arrow {
-  color: var(--accent);
-  font-size: 18px;
-  padding-bottom: 4px;
-}
-.none {
-  font-size: 12px;
-  color: var(--text-faint);
-  padding: 7px 0;
+  align-self: flex-end;
+  color: var(--text-dim);
+  font-size: var(--fs-lg);
+  line-height: 52px;
 }
 .modes {
   margin-bottom: 14px;
@@ -357,11 +381,11 @@ function run(): void {
 .seg button.on {
   background: var(--accent-soft);
   border-color: var(--accent);
-  color: var(--accent);
+  color: var(--accent-text);
 }
 .hint {
   margin: 8px 2px 0;
-  font-size: 12px;
+  font-size: var(--fs-sm);
   line-height: 1.5;
   color: var(--text-dim);
 }
@@ -372,9 +396,9 @@ function run(): void {
   margin-bottom: 14px;
   padding: 9px 12px;
   border-radius: var(--radius-sm);
-  background: rgba(229, 97, 106, 0.12);
+  background: var(--danger-soft);
   border: 1px solid var(--danger);
-  font-size: 12px;
+  font-size: var(--fs-sm);
   color: var(--text);
 }
 .prod label {
@@ -390,7 +414,7 @@ function run(): void {
   margin-bottom: 10px;
 }
 .top label {
-  font-size: 12px;
+  font-size: var(--fs-sm);
   color: var(--text-dim);
 }
 .set-all {
@@ -422,7 +446,7 @@ function run(): void {
 .tname {
   flex: 1;
   font-family: var(--mono);
-  font-size: 12px;
+  font-size: var(--fs-sm);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -434,7 +458,7 @@ function run(): void {
 .seg-sm button {
   flex: none;
   padding: 4px 10px;
-  font-size: 11px;
+  font-size: var(--fs-xs);
   border-color: var(--border-strong);
 }
 .seg-sm button:first-child {
@@ -444,9 +468,9 @@ function run(): void {
   border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
 }
 .seg-sm button.on.skip {
-  background: rgba(229, 97, 106, 0.15);
+  background: var(--danger-soft);
   border-color: var(--danger);
-  color: var(--danger);
+  color: var(--danger-text);
 }
 .empty {
   padding: 20px;
