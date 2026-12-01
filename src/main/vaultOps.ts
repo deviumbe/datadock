@@ -6,7 +6,7 @@ import type { VaultPayload } from './vault'
 import * as store from './storage'
 import * as settings from './settings'
 import { disconnectAll } from './db'
-import { startMcp, stopMcp } from './mcp'
+import { startMcp } from './mcp'
 
 // Glue between the vault file and the rest of the main process: hands decrypted
 // data to storage/settings, tears everything down on lock, and tells the
@@ -72,7 +72,6 @@ export async function unlockWithTouchId(): Promise<VaultStatus> {
 /** Close every database, forget the key and in-memory data, show the lock screen. */
 export async function lock(): Promise<VaultStatus> {
   if (!vault.isConfigured() || !vault.isUnlocked()) return vault.status()
-  stopMcp()
   await disconnectAll()
   vault.lock()
   store.reset()
@@ -115,7 +114,6 @@ export function init(): void {
     broadcast('vault:changed', vault.status())
   })
   vault.onForcedLock(async (reason) => {
-    stopMcp()
     await disconnectAll()
     store.reset()
     settings.reset()

@@ -6,11 +6,18 @@
 //  - OFF by default; `enabled` is a hard kill-switch (port is closed when off).
 //  - Binds to 127.0.0.1 only and requires a bearer token on every request.
 //  - Per-connection `mcpExcluded` hides a connection entirely.
+//  - Locking the vault does not close the port: tools answer "locked" until the
+//    user unlocks, so agents never have to reconnect. Only the port and a hash of
+//    the token live outside the vault, so a locked launch can listen too.
 //  - Read-only by default; writes need the global `allowWrites` opt-in AND a
 //    connection that is not read-only. Production connections stay read-only
 //    unless the connection itself opts in with `mcpProductionWrites`.
 
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from 'http'
+import { app } from 'electron'
+import { createHash, timingSafeEqual } from 'crypto'
+import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'fs'
+import { join } from 'path'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
 import { z } from 'zod'
@@ -19,9 +26,62 @@ import * as store from './storage'
 import * as db from './db'
 import * as settings from './settings'
 import { prepareStatement } from './sqlGuard'
+import * as vault from './vault'
+
+interface Endpoint {
+  port: number
+  tokenHash: string
+}
 
 let httpServer: Server | undefined
+let serving: Endpoint | undefined
 let lastError: string | undefined
+
+const LOCKED_MESSAGE = 'DataDock is locked. Ask the user to unlock DataDock, then retry this call.'
+
+function locked(): boolean {
+  return vault.isConfigured() && !vault.isUnlocked()
+}
+
+function assertUnlocked(): void {
+  if (locked()) throw new Error(LOCKED_MESSAGE)
+}
+
+function hashToken(token: string): string {
+  return createHash('sha256').update(token).digest('hex')
+}
+
+function endpointFile(): string {
+  return join(app.getPath('userData'), 'mcp-endpoint.json')
+}
+
+function readEndpoint(): Endpoint | undefined {
+  try {
+    const e = JSON.parse(readFileSync(endpointFile(), 'utf-8')) as Partial<Endpoint>
+    return typeof e.port === 'number' && typeof e.tokenHash === 'string'
+      ? { port: e.port, tokenHash: e.tokenHash }
+      : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function writeEndpoint(e: Endpoint | undefined): void {
+  try {
+    if (e) writeFileSync(endpointFile(), JSON.stringify(e), 'utf-8')
+    else if (existsSync(endpointFile())) unlinkSync(endpointFile())
+  } catch {
+    /* best effort: without it a locked launch just waits for unlock */
+  }
+}
+
+/** The endpoint the user configured, or, while locked, the one we last served. */
+function desiredEndpoint(): Endpoint | undefined {
+  if (locked()) return serving ?? readEndpoint()
+  const cfg = settings.getMcpSettings()
+  if (!cfg.enabled || !cfg.token) return undefined
+  return { port: cfg.port, tokenHash: hashToken(cfg.token) }
+}
 
 // ---- helpers ----------------------------------------------------------------
 
@@ -102,7 +162,8 @@ function buildServer(): McpServer {
         'workspace / project / environment / connection. Call list_connections to discover ' +
         'them, then list_tables / describe_table / run_query against a connection by its id, ' +
         'its full path or its (unique) name. Queries are read-only unless the user has ' +
-        'enabled writes.'
+        'enabled writes. When DataDock is locked every tool says so; ask the user to unlock ' +
+        'and retry, there is no need to reconnect.'
     }
   )
 
@@ -116,6 +177,7 @@ function buildServer(): McpServer {
       inputSchema: {}
     },
     async () => {
+      assertUnlocked()
       const list = visibleConnections().map((c) => ({
         id: c.id,
         name: c.name,
@@ -140,6 +202,7 @@ function buildServer(): McpServer {
       inputSchema: { connection: z.string().describe('Connection id, full path or name') }
     },
     async ({ connection }) => {
+      assertUnlocked()
       const conn = resolveTarget(connection)
       await ensureConnected(conn)
       const tables = await db.getAdapter(conn.id).listTables()
@@ -159,6 +222,7 @@ function buildServer(): McpServer {
       }
     },
     async ({ connection, table, schema }) => {
+      assertUnlocked()
       const conn = resolveTarget(connection)
       await ensureConnected(conn)
       const adapter = db.getAdapter(conn.id)
@@ -184,6 +248,7 @@ function buildServer(): McpServer {
       }
     },
     async ({ connection, sql }) => {
+      assertUnlocked()
       const conn = resolveTarget(connection)
       await ensureConnected(conn)
       const statement = prepareStatement(conn.driver, sql, readOnlyFor(conn))
@@ -203,10 +268,10 @@ function unauthorized(res: ServerResponse): void {
 }
 
 function authed(req: IncomingMessage): boolean {
-  const token = settings.getMcpSettings().token
-  if (!token) return false
   const header = req.headers['authorization']
-  return header === `Bearer ${token}`
+  if (!serving || typeof header !== 'string' || !header.startsWith('Bearer ')) return false
+  const given = Buffer.from(hashToken(header.slice('Bearer '.length)), 'hex')
+  return timingSafeEqual(given, Buffer.from(serving.tokenHash, 'hex'))
 }
 
 async function readBody(req: IncomingMessage): Promise<unknown> {
@@ -267,26 +332,38 @@ export function stopMcp(): void {
     httpServer.close()
     httpServer = undefined
   }
+  serving = undefined
 }
 
-/** Start (or restart) the server from current settings. No-op when disabled. */
+/**
+ * Bring the server in line with the current settings. Rebinds only when the
+ * port changes, so connected agents keep working across token changes, vault
+ * locks and unlocks. No-op when disabled.
+ */
 export function startMcp(): McpInfo {
-  stopMcp()
-  lastError = undefined
-  const cfg = settings.getMcpSettings()
-  if (!cfg.enabled) return getMcpInfo()
-  if (!cfg.token) {
-    lastError = 'No token configured.'
+  const next = desiredEndpoint()
+  if (!locked()) writeEndpoint(next)
+  if (!next) {
+    stopMcp()
+    lastError = locked() ? undefined : settings.getMcpSettings().enabled ? 'No token configured.' : undefined
     return getMcpInfo()
   }
+  if (isRunning() && serving?.port === next.port) {
+    serving = next
+    return getMcpInfo()
+  }
+  stopMcp()
+  lastError = undefined
   const srv = createServer((req, res) => void handle(req, res))
   srv.on('error', (err) => {
     lastError = err instanceof Error ? err.message : String(err)
     httpServer = undefined
+    serving = undefined
   })
   // 127.0.0.1 only — never expose the endpoint beyond the local machine.
-  srv.listen(cfg.port, '127.0.0.1')
+  srv.listen(next.port, '127.0.0.1')
   httpServer = srv
+  serving = next
   return getMcpInfo()
 }
 
@@ -300,13 +377,12 @@ export function setEnabled(enabled: boolean): McpInfo {
 export function setConfig(partial: { port?: number; allowWrites?: boolean }): McpInfo {
   const before = settings.getMcpSettings()
   settings.setMcpSettings(partial)
-  // Port change requires a rebind; allowWrites is read live per request.
-  if (isRunning() && partial.port !== undefined && partial.port !== before.port) startMcp()
+  // allowWrites is read live per request.
+  if (partial.port !== undefined && partial.port !== before.port) return startMcp()
   return getMcpInfo()
 }
 
 export function regenerateToken(): McpInfo {
   settings.regenerateMcpToken()
-  // Token is validated live per request, so no restart is needed.
-  return getMcpInfo()
+  return startMcp()
 }
