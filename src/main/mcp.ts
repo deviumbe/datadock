@@ -7,7 +7,8 @@
 //  - Binds to 127.0.0.1 only and requires a bearer token on every request.
 //  - Per-connection `mcpExcluded` hides a connection entirely.
 //  - Read-only by default; writes need the global `allowWrites` opt-in AND a
-//    connection that is not marked read-only / production.
+//    connection that is not read-only. Production connections stay read-only
+//    unless the connection itself opts in with `mcpProductionWrites`.
 
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from 'http'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
@@ -63,7 +64,8 @@ async function ensureConnected(conn: ConnectionConfig): Promise<void> {
 /** True when writes must be blocked for this connection. */
 function readOnlyFor(conn: ConnectionConfig): boolean {
   const allowWrites = settings.getMcpSettings().allowWrites
-  return !(allowWrites && !conn.readOnly && !conn.production)
+  if (!allowWrites || conn.readOnly) return true
+  return !!conn.production && !conn.mcpProductionWrites
 }
 
 /** Compact, token-bounded rendering of a result set. */
@@ -123,7 +125,8 @@ function buildServer(): McpServer {
         database: c.database ?? c.filePath ?? null,
         connected: db.isConnected(c.id),
         readOnly: !!c.readOnly,
-        production: !!c.production
+        production: !!c.production,
+        writable: !readOnlyFor(c)
       }))
       return ok(JSON.stringify(list, null, 2))
     }

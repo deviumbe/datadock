@@ -44,6 +44,7 @@ function blank(): ConnectionConfig {
     mssqlAuthType: 'sql',
     readOnly: false,
     production: false,
+    mcpProductionWrites: false,
     mcpExcluded: false,
     sshEnabled: false,
     sshPort: 22,
@@ -213,6 +214,10 @@ function save(): void {
       <label class="check span2 ro">
         <input type="checkbox" v-model="form.production" />
         <span>Production: show a prominent red banner when this connection is active</span>
+      </label>
+      <label v-if="form.production" class="check span2 ro">
+        <input type="checkbox" v-model="form.mcpProductionWrites" />
+        <span>Allow MCP writes on this production connection (also needs "Allow writes" in the MCP settings)</span>
       </label>
       <label class="check span2 ro">
         <input type="checkbox" v-model="form.mcpExcluded" />

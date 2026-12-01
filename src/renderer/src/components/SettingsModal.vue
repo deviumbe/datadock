@@ -964,7 +964,7 @@ onBeforeUnmount(() => clearTimeout(nudgeTimer))
               <div class="setting">
                 <div class="setting-label">
                   <span>Allow writes</span>
-                  <small>Off = read-only (SELECT/SHOW/EXPLAIN). Writes never touch read-only or production connections.</small>
+                  <small>Off = read-only (SELECT/SHOW/EXPLAIN). Read-only connections are never written; production only when the connection allows MCP writes.</small>
                 </div>
                 <div class="setting-control">
                   <button

@@ -146,6 +146,8 @@ export interface ConnectionConfig {
   readOnly?: boolean
   /** Show a prominent red "PRODUCTION" banner for this connection. */
   production?: boolean
+  /** Let MCP agents write to this production connection (blocked by default). */
+  mcpProductionWrites?: boolean
   /** Hide this connection from the MCP server (no discovery or query access). */
   mcpExcluded?: boolean
   /** Server connection: the sidebar lists every database on the server and each
