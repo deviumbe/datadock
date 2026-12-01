@@ -10,7 +10,7 @@ import {
   type FSWatcher
 } from 'fs'
 import { basename, dirname, join } from 'path'
-import { createCipheriv, createDecipheriv, randomBytes, scrypt as scryptCb } from 'crypto'
+import { createCipheriv, createDecipheriv, randomBytes, scrypt as scryptCb, timingSafeEqual } from 'crypto'
 import { promisify } from 'util'
 import type { Catalog, VaultConfigInput, VaultStatus } from '@shared/types'
 import type { VaultSettings } from './settings'
@@ -35,6 +35,8 @@ const FORMAT_VERSION = 1
 const KDF = { N: 1 << 17, r: 8, p: 1 }
 const KEY_BYTES = 32
 const WATCH_DEBOUNCE_MS = 600
+const MIN_PASSPHRASE_LENGTH = 8
+const REKEYED_ELSEWHERE = 'The vault was re-keyed on another device. Unlock with the new passphrase.'
 
 export interface VaultPayload {
   catalog: Catalog
@@ -160,6 +162,16 @@ async function deriveKey(passphrase: string, params: VaultHeader['kdf']): Promis
     p: params.p,
     maxmem: 256 * 1024 * 1024
   })
+}
+
+function freshKdf(): VaultHeader['kdf'] {
+  return { name: 'scrypt', ...KDF, salt: randomBytes(16).toString('base64') }
+}
+
+function assertPassphraseLength(passphrase: string): void {
+  if (passphrase.length < MIN_PASSPHRASE_LENGTH) {
+    throw new Error(`Use a passphrase of at least ${MIN_PASSPHRASE_LENGTH} characters.`)
+  }
 }
 
 /** The header fields GCM authenticates, so a tampered revision or salt fails to decrypt. */
@@ -289,9 +301,9 @@ export async function createVault(
   initial: VaultPayload,
   touchId: boolean
 ): Promise<void> {
-  if (passphrase.length < 8) throw new Error('Use a passphrase of at least 8 characters.')
+  assertPassphraseLength(passphrase)
   if (existsSync(path)) throw new Error('A file already exists at that location. Use "Open existing vault" instead.')
-  const params: VaultHeader['kdf'] = { name: 'scrypt', ...KDF, salt: randomBytes(16).toString('base64') }
+  const params = freshKdf()
   const k = await deriveKey(passphrase, params)
   const header = encrypt(initial, k, params, 1)
   writeAtomic(path, header)
@@ -335,6 +347,49 @@ export async function unlockWithTouchId(): Promise<VaultPayload> {
   return data
 }
 
+/**
+ * Re-encrypt the vault under a key derived from `next`. The fresh salt is what
+ * tells other devices that the key they hold is void.
+ */
+export async function changePassphrase(current: string, next: string): Promise<void> {
+  const cfg = loadConfig()
+  if (!cfg || !key || !payload || !kdf) throw new Error('DataDock is locked')
+  assertPassphraseLength(next)
+  if (next.normalize('NFKC') === current.normalize('NFKC')) {
+    throw new Error('The new passphrase is the same as the current one.')
+  }
+  const oldKey = key
+  // Deriving takes a while: the vault may have been locked or switched meanwhile.
+  const assertStillUnlocked = (): void => {
+    if (key !== oldKey) throw new Error('The vault was locked before the passphrase could be changed.')
+  }
+  const currentKey = await deriveKey(current, kdf)
+  assertStillUnlocked()
+  if (!timingSafeEqual(currentKey, oldKey)) throw new Error('The current passphrase is not correct.')
+  const params = freshKdf()
+  const newKey = await deriveKey(next, params)
+  assertStillUnlocked()
+
+  // No existsSync guard: with the synced folder unmounted, writing here would
+  // leave the real file under the old passphrase.
+  assertNotChangedElsewhere(readHeader(cfg.path))
+  const header = encrypt(payload, newKey, params, revision + 1)
+  writeAtomic(cfg.path, header)
+  key = newKey
+  kdf = params
+  revision = header.revision
+  updatedAt = header.updatedAt
+  oldKey.fill(0)
+
+  if (!loadConfig()?.touchId) return
+  try {
+    storeTouchIdKey(newKey)
+  } catch {
+    // The passphrase change itself is already on disk; only the shortcut is lost.
+    dropTouchIdKey()
+  }
+}
+
 export function lock(): void {
   stopWatching()
   key?.fill(0)
@@ -374,13 +429,7 @@ export function save(partial: Partial<VaultPayload>): void {
   const cfg = loadConfig()
   if (!cfg || !key || !payload || !kdf) throw new Error('DataDock is locked')
   if (existsSync(cfg.path)) {
-    const onDisk = readHeader(cfg.path)
-    if (onDisk.revision > revision) {
-      reloadFrom(onDisk)
-      throw new Error(
-        'The vault was changed on another device and has been reloaded here. Please redo your change.'
-      )
-    }
+    assertNotChangedElsewhere(readHeader(cfg.path))
   }
   const next: VaultPayload = { ...payload, ...partial }
   const header = encrypt(next, key, kdf, revision + 1)
@@ -388,6 +437,26 @@ export function save(partial: Partial<VaultPayload>): void {
   payload = next
   revision = header.revision
   updatedAt = header.updatedAt
+}
+
+function assertNotChangedElsewhere(onDisk: VaultHeader): void {
+  // Checked regardless of revision: both devices may have reached the same one,
+  // and writing with our key would undo the other device's passphrase change.
+  if (onDisk.kdf.salt !== kdf?.salt) {
+    lockAfterRekey()
+    throw new Error(REKEYED_ELSEWHERE)
+  }
+  if (onDisk.revision > revision) {
+    reloadFrom(onDisk)
+    throw new Error(
+      'The vault was changed on another device and has been reloaded here. Please redo your change.'
+    )
+  }
+}
+
+function lockAfterRekey(): void {
+  lock()
+  for (const cb of lockedListeners) cb(REKEYED_ELSEWHERE)
 }
 
 function reloadFrom(header: VaultHeader): void {
@@ -439,7 +508,6 @@ async function checkDisk(path: string, retriesLeft: number): Promise<void> {
     reloadFrom(header)
   } catch {
     // A new salt means the passphrase was changed elsewhere: our key is void.
-    lock()
-    for (const cb of lockedListeners) cb('The vault was re-keyed on another device. Unlock with the new passphrase.')
+    lockAfterRekey()
   }
 }

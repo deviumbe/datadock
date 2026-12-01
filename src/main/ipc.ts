@@ -524,6 +524,9 @@ export function registerIpc(): void {
   )
   handle('vault:unlockTouchId', () => vaultOps.unlockWithTouchId())
   handle('vault:lock', () => vaultOps.lock())
+  handle('vault:changePassphrase', (current: string, next: string) =>
+    vaultOps.changePassphrase(current, next)
+  )
   handle('vault:setConfig', (input: VaultConfigInput) => vaultOps.setConfig(input))
   handle('vault:pickLocation', (mode: 'create' | 'open') => vaultOps.pickLocation(mode))
 

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import Icon from './Icon.vue'
-import { ref, reactive, computed, onMounted, useId } from 'vue'
+import { ref, reactive, computed, nextTick, onBeforeUnmount, onMounted, useId } from 'vue'
 import { useSettings } from '../stores/settings'
 import { useUi } from '../stores/ui'
 import { useTheme } from '../stores/theme'
@@ -39,7 +39,7 @@ type Section = 'ai' | 'appearance' | 'ssh' | 'mcp' | 'vault' | 'about'
 const section = ref<Section>('ai')
 
 const dialog = ref<HTMLElement>()
-useDialog(dialog, { onEscape: () => emit('close') })
+useDialog(dialog, { onEscape: () => void requestClose() })
 
 const appVersion = ref('0.1.0')
 onMounted(async () => {
@@ -238,6 +238,7 @@ function blankSshDraft(): SshProfileInput {
   return { name: '', host: '', port: 22, user: '', authMethod: 'key', keyPath: '' }
 }
 const sshDraft = ref<SshProfileInput>(blankSshDraft())
+const sshSaved = ref<SshProfileInput>(blankSshDraft())
 const sshEditingId = ref<string | null>(null)
 const sshEditingHasSecret = ref(false)
 const sshSaving = ref(false)
@@ -255,12 +256,19 @@ function editSshProfile(p: SshProfile): void {
     authMethod: p.authMethod,
     keyPath: p.keyPath ?? ''
   }
+  sshSaved.value = { ...sshDraft.value }
 }
 function newSshProfile(): void {
   sshEditingId.value = null
   sshEditingHasSecret.value = false
   sshDraft.value = blankSshDraft()
+  sshSaved.value = blankSshDraft()
 }
+const sshDirty = computed(() =>
+  (Object.keys(sshDraft.value) as (keyof SshProfileInput)[]).some(
+    (k) => (sshDraft.value[k] ?? '') !== (sshSaved.value[k] ?? '')
+  )
+)
 function cancelSshEdit(): void {
   newSshProfile()
 }
@@ -301,13 +309,22 @@ function setSshAuth(m: SshAuthMethod): void {
 const vault = useVault()
 const ws = useWorkspace()
 const vaultStatus = computed(() => vault.status)
-const vaultMode = ref<'idle' | 'create' | 'open'>('idle')
+const vaultMode = ref<'idle' | 'create' | 'open' | 'change'>('idle')
+const VAULT_FORM = {
+  create: { title: 'New vault', submit: 'Create vault', passphrase: 'Passphrase' },
+  open: { title: 'Open vault', submit: 'Open vault', passphrase: 'Passphrase' },
+  change: { title: 'Change passphrase', submit: 'Change passphrase', passphrase: 'New passphrase' }
+}
+const vaultForm = computed(() => (vaultMode.value === 'idle' ? null : VAULT_FORM[vaultMode.value]))
+const vaultEditor = ref<HTMLFormElement | null>(null)
 const vaultPath = ref('')
+const vaultCurrentPass = ref('')
 const vaultPass = ref('')
 const vaultPass2 = ref('')
 const vaultTouchId = ref(true)
 const vaultBusy = ref(false)
 const vaultError = ref('')
+const vaultSuccess = ref('')
 const AUTO_LOCK_CHOICES = [0, 5, 15, 30, 60, 240]
 
 onMounted(() => void vault.refresh())
@@ -318,31 +335,44 @@ function fmtWhen(iso?: string): string {
   return Number.isNaN(d.getTime()) ? '' : d.toLocaleString()
 }
 
-async function startVault(mode: 'create' | 'open'): Promise<void> {
-  vaultError.value = ''
-  const path = await vault.pickLocation(mode)
+async function startVault(mode: 'create' | 'open' | 'change'): Promise<void> {
+  clearVaultForm()
+  const path = mode === 'change' ? vaultStatus.value?.path : await vault.pickLocation(mode)
   if (!path) return
   vaultPath.value = path
-  vaultPass.value = ''
-  vaultPass2.value = ''
   vaultTouchId.value = !!vaultStatus.value?.touchIdAvailable
   vaultMode.value = mode
+  await nextTick()
+  vaultEditor.value?.scrollIntoView({ block: 'end' })
+}
+function clearVaultForm(): void {
+  vaultCurrentPass.value = ''
+  vaultPass.value = ''
+  vaultPass2.value = ''
+  vaultError.value = ''
+  vaultSuccess.value = ''
 }
 function cancelVault(): void {
   vaultMode.value = 'idle'
-  vaultPass.value = ''
-  vaultPass2.value = ''
-  vaultError.value = ''
+  clearVaultForm()
 }
 const canSubmitVault = computed(() => {
   if (vaultBusy.value || !vaultPath.value || vaultPass.value.length < 8) return false
-  return vaultMode.value === 'open' || vaultPass.value === vaultPass2.value
+  if (vaultMode.value === 'open') return true
+  if (vaultMode.value === 'change' && !vaultCurrentPass.value) return false
+  return vaultPass.value === vaultPass2.value
 })
 async function submitVault(): Promise<void> {
   if (!canSubmitVault.value) return
   vaultBusy.value = true
   vaultError.value = ''
   try {
+    if (vaultMode.value === 'change') {
+      await vault.changePassphrase(vaultCurrentPass.value, vaultPass.value)
+      cancelVault()
+      vaultSuccess.value = 'Passphrase changed.'
+      return
+    }
     if (vaultMode.value === 'create') {
       await vault.create(vaultPath.value, vaultPass.value, vaultTouchId.value)
     } else {
@@ -376,11 +406,59 @@ async function lockNow(): Promise<void> {
   await vault.lock()
   emit('close')
 }
+
+// Closing. Fields that save on blur (model, URL, port) never count as unsaved.
+const unsavedChanges = computed(() => {
+  const found = providers.value
+    .filter((p) => keyDraft[p.provider]?.trim())
+    .map((p) => `${p.label} API key`)
+  if (sshDirty.value) found.push('SSH profile')
+  if (vaultCurrentPass.value || vaultPass.value || vaultPass2.value) found.push('Vault passphrase')
+  return found
+})
+const busy = computed(() => vaultBusy.value || sshSaving.value)
+
+async function requestClose(): Promise<void> {
+  if (busy.value) return
+  if (unsavedChanges.value.length) {
+    const discard = await ui.confirmDialog({
+      title: 'Discard unsaved changes?',
+      message: `These changes have not been saved:\n\n${unsavedChanges.value.map((c) => `• ${c}`).join('\n')}`,
+      confirmLabel: 'Discard changes',
+      cancelLabel: 'Keep editing',
+      danger: true
+    })
+    if (!discard) return
+    // Let the confirmation unmount first so focus returns through both dialogs.
+    await nextTick()
+  } else {
+    // Escape leaves the focused field without blurring it, which would skip its save.
+    const focused = document.activeElement
+    if (focused instanceof HTMLElement && dialog.value?.contains(focused)) focused.blur()
+  }
+  emit('close')
+}
+
+const NUDGE_MS = 900
+const closeButton = ref<HTMLButtonElement>()
+const nudging = ref(false)
+let nudgeTimer: ReturnType<typeof setTimeout> | undefined
+
+async function nudgeClose(): Promise<void> {
+  clearTimeout(nudgeTimer)
+  nudging.value = false
+  await nextTick()
+  // Reading layout restarts the animation when the backdrop is clicked repeatedly.
+  void closeButton.value?.offsetWidth
+  nudging.value = true
+  nudgeTimer = setTimeout(() => (nudging.value = false), NUDGE_MS)
+}
+onBeforeUnmount(() => clearTimeout(nudgeTimer))
 </script>
 
 <template>
   <Teleport to="body">
-    <div class="overlay" @mousedown.self="emit('close')">
+    <div class="overlay" @mousedown.self.prevent="nudgeClose">
       <div ref="dialog" class="settings" role="dialog" aria-modal="true" aria-label="Settings" tabindex="-1">
         <nav class="nav" aria-label="Settings sections">
           <div class="nav-title">Settings</div>
@@ -391,7 +469,7 @@ async function lockNow(): Promise<void> {
           <button :class="{ on: section === 'vault' }" :aria-current="section === 'vault' ? 'page' : undefined" @click="section = 'vault'"><Icon name="folder" :size="13" /> Vault</button>
           <button :class="{ on: section === 'about' }" :aria-current="section === 'about' ? 'page' : undefined" @click="section = 'about'"><Icon name="info" :size="13" /> About</button>
           <div class="nav-spacer" />
-          <button class="close-x" @click="emit('close')">Close <Icon name="x" :size="12" /></button>
+          <button ref="closeButton" class="close-x" :class="{ nudge: nudging }" :disabled="busy" @click="requestClose">Close <Icon name="x" :size="12" /></button>
         </nav>
 
         <div class="panel">
@@ -985,6 +1063,7 @@ async function lockNow(): Promise<void> {
               </div>
 
               <div class="vault-actions">
+                <button class="btn" :disabled="vaultMode !== 'idle' || !vaultStatus.fileExists" @click="startVault('change')">Change passphrase…</button>
                 <button class="btn btn-ghost" :disabled="vaultMode !== 'idle'" @click="startVault('open')">Switch to another vault…</button>
               </div>
             </template>
@@ -1001,41 +1080,56 @@ async function lockNow(): Promise<void> {
               </p>
             </template>
 
-            <form v-if="vaultMode !== 'idle'" class="vault-editor" @submit.prevent="submitVault">
-              <h3>{{ vaultMode === 'create' ? 'New vault' : 'Open vault' }}</h3>
+            <form v-if="vaultForm" ref="vaultEditor" class="vault-editor" @submit.prevent="submitVault">
+              <h3>{{ vaultForm.title }}</h3>
               <div class="vault-path mono" :title="vaultPath">{{ vaultPath }}</div>
               <div class="form-grid">
+                <div v-if="vaultMode === 'change'" class="field span2">
+                  <label :for="`${uid}-current-passphrase`">Current passphrase</label>
+                  <input :id="`${uid}-current-passphrase`"
+                    class="input"
+                    type="password"
+                    v-model="vaultCurrentPass"
+                    autocomplete="current-password"
+                    autofocus
+                  />
+                </div>
                 <div class="field span2">
-                  <label :for="`${uid}-passphrase`">Passphrase</label>
+                  <label :for="`${uid}-passphrase`">{{ vaultForm.passphrase }}</label>
                   <input :id="`${uid}-passphrase`"
                     class="input"
                     type="password"
                     v-model="vaultPass"
                     autocomplete="new-password"
                     placeholder="at least 8 characters"
-                    autofocus
+                    :autofocus="vaultMode !== 'change'"
                   />
                 </div>
-                <div v-if="vaultMode === 'create'" class="field span2">
-                  <label :for="`${uid}-repeat-passphrase`">Repeat passphrase</label>
+                <div v-if="vaultMode !== 'open'" class="field span2">
+                  <label :for="`${uid}-repeat-passphrase`">Repeat {{ vaultForm.passphrase.toLowerCase() }}</label>
                   <input :id="`${uid}-repeat-passphrase`" class="input" type="password" v-model="vaultPass2" autocomplete="new-password" />
                 </div>
-                <label v-if="vaultStatus?.touchIdAvailable" class="check span2">
+                <label v-if="vaultMode !== 'change' && vaultStatus?.touchIdAvailable" class="check span2">
                   <input type="checkbox" v-model="vaultTouchId" />
                   Unlock with Touch ID on this Mac
                 </label>
               </div>
-              <p v-if="vaultMode === 'create'" class="ssh-note">
+              <p v-if="vaultMode !== 'open'" class="ssh-note">
                 There is no recovery: a forgotten passphrase means the vault cannot be opened anywhere.
+                <template v-if="vaultMode === 'change'">
+                  Other Macs will ask for the new passphrase. Older copies of the file, such as your cloud
+                  folder's version history, still open with the old one.
+                </template>
               </p>
               <div class="ssh-editor-actions">
                 <button class="btn btn-primary" type="submit" :disabled="!canSubmitVault">
-                  {{ vaultBusy ? 'Working…' : vaultMode === 'create' ? 'Create vault' : 'Open vault' }}
+                  {{ vaultBusy ? 'Working…' : vaultForm.submit }}
                 </button>
                 <button class="btn btn-ghost" type="button" :disabled="vaultBusy" @click="cancelVault">Cancel</button>
               </div>
             </form>
             <p v-if="vaultError" class="ssh-err" role="alert">{{ vaultError }}</p>
+            <p v-if="vaultSuccess" class="vault-success" role="status">{{ vaultSuccess }}</p>
           </section>
 
           <!-- About -->
@@ -1135,6 +1229,22 @@ async function lockNow(): Promise<void> {
 .close-x {
   color: var(--text-faint);
   font-size: var(--fs-sm);
+}
+.nav button.close-x.nudge {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  animation: close-nudge 0.36s var(--ease-out);
+}
+@keyframes close-nudge {
+  20% {
+    transform: translateX(-5px);
+  }
+  45% {
+    transform: translateX(4px);
+  }
+  70% {
+    transform: translateX(-2px);
+  }
 }
 .panel {
   flex: 1;
@@ -1775,6 +1885,11 @@ h2 {
   gap: 8px;
   color: var(--text-dim);
   font-size: var(--fs-base);
+}
+.vault-success {
+  margin-top: 10px;
+  font-size: var(--fs-sm);
+  color: var(--ok-text);
 }
 .ssh-err {
   margin-top: 10px;

@@ -38,6 +38,9 @@ export const useVault = defineStore('vault', () => {
   async function open(path: string, passphrase: string, touchId: boolean): Promise<void> {
     status.value = await window.api.vault.open(path, passphrase, touchId)
   }
+  async function changePassphrase(current: string, next: string): Promise<void> {
+    status.value = await window.api.vault.changePassphrase(current, next)
+  }
   async function setConfig(input: VaultConfigInput): Promise<void> {
     status.value = await window.api.vault.setConfig(input)
   }
@@ -78,6 +81,7 @@ export const useVault = defineStore('vault', () => {
     lock,
     create,
     open,
+    changePassphrase,
     setConfig,
     pickLocation,
     listen

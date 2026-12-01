@@ -81,6 +81,11 @@ export async function lock(): Promise<VaultStatus> {
   return vault.status()
 }
 
+export async function changePassphrase(current: string, next: string): Promise<VaultStatus> {
+  await vault.changePassphrase(current, next)
+  return vault.status()
+}
+
 export function setConfig(input: VaultConfigInput): VaultStatus {
   return vault.setConfig(input)
 }

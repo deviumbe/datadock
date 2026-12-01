@@ -21,7 +21,7 @@ const messageId = useId()
       <p :id="messageId" class="cf-msg">{{ ui.confirmState.message }}</p>
     </div>
     <template #footer>
-      <button class="btn btn-ghost" :data-autofocus="ui.confirmState.danger ? '' : undefined" @click="ui.resolveConfirm(false)">Cancel</button>
+      <button class="btn btn-ghost" :data-autofocus="ui.confirmState.danger ? '' : undefined" @click="ui.resolveConfirm(false)">{{ ui.confirmState.cancelLabel ?? 'Cancel' }}</button>
       <button
         class="btn"
         :data-autofocus="ui.confirmState.danger ? undefined : ''"

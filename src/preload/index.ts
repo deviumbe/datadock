@@ -415,6 +415,8 @@ const api = {
       invoke<VaultStatus>('vault:unlock', passphrase, rememberTouchId),
     unlockTouchId: () => invoke<VaultStatus>('vault:unlockTouchId'),
     lock: () => invoke<VaultStatus>('vault:lock'),
+    changePassphrase: (current: string, next: string) =>
+      invoke<VaultStatus>('vault:changePassphrase', current, next),
     setConfig: (input: VaultConfigInput) => invoke<VaultStatus>('vault:setConfig', input),
     pickLocation: (mode: 'create' | 'open') =>
       invoke<string | null>('vault:pickLocation', mode),
