@@ -832,6 +832,11 @@ export function supportsServerMode(driver: string): boolean {
   return !!DRIVER_CAPS[driver as DriverType]?.databases
 }
 
+/** Server drivers whose adapter can create databases (Snowflake only lists them). */
+export function supportsCreateDatabase(driver: string): boolean {
+  return supportsServerMode(driver) && driver !== 'snowflake'
+}
+
 const SERVER_DB_SEP = '::'
 
 /**

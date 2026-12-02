@@ -5,7 +5,7 @@ import { useUi } from '../stores/ui'
 import { useTheme } from '../stores/theme'
 import { useTabs } from '../stores/tabs'
 import type { Workspace, ConnectionConfig, Environment, Project, Topology } from '@shared/types'
-import { isConnectionOpen, serverDatabaseId } from '@shared/types'
+import { isConnectionOpen, serverDatabaseId, supportsCreateDatabase } from '@shared/types'
 import logoUrl from '../assets/logo.webp'
 import Icon from './Icon.vue'
 import ContextMenu, { type MenuItem } from './ContextMenu.vue'
@@ -100,6 +100,56 @@ function visibleDatabases(serverId: string): string[] {
   const all = ws.serverDatabases[serverId] ?? []
   const needle = dbFilter[serverId]?.trim().toLowerCase()
   return needle ? all.filter((d) => d.toLowerCase().includes(needle)) : all
+}
+
+// ---- new database on a server ----------------------------------------------
+
+const vFocus = { mounted: (el: HTMLElement) => el.focus() }
+
+const newDb = reactive<{ serverId: string | null; name: string; error: string; busy: boolean }>({
+  serverId: null,
+  name: '',
+  error: '',
+  busy: false
+})
+
+function canCreateDatabase(conn: ConnectionConfig): boolean {
+  return !!conn.serverMode && supportsCreateDatabase(conn.driver) && !ws.isReadOnly(conn.id)
+}
+
+function startNewDatabase(conn: ConnectionConfig): void {
+  if (!ws.expandedServers.has(conn.id)) ws.toggleServer(conn.id)
+  Object.assign(newDb, { serverId: conn.id, name: '', error: '', busy: false })
+}
+
+function cancelNewDatabase(): void {
+  if (!newDb.busy) newDb.serverId = null
+}
+
+async function createDatabase(conn: ConnectionConfig): Promise<void> {
+  const name = newDb.name.trim()
+  if (!name || newDb.busy) return
+  if (conn.production) {
+    const ok = await ui.confirmDialog({
+      title: 'Create database on production',
+      message: `"${conn.name}" is marked as production. Create database "${name}" on it?`,
+      confirmLabel: 'Create database'
+    })
+    if (!ok) return
+  }
+  newDb.busy = true
+  newDb.error = ''
+  try {
+    await ws.ensureConnected(conn.id)
+    await window.api.db.createDatabase(conn.id, name)
+    newDb.serverId = null
+    await ws.loadServerDatabases(conn.id)
+    await ws.connectAndOpen(serverDatabaseId(conn.id, name))
+  } catch (e) {
+    newDb.error = e instanceof Error ? e.message : String(e)
+  } finally {
+    newDb.busy = false
+  }
 }
 
 // ---- workspace filter --------------------------------------------------------
@@ -326,6 +376,7 @@ const DRIVER_LABEL: Record<string, string> = {
                   :title="stateTitle(conn.id)"
                 />
                 <div class="row-actions" data-row-actions @click.stop>
+                  <button v-if="canCreateDatabase(conn)" class="btn-ghost icon" title="New database" @click="startNewDatabase(conn)"><Icon name="plus" :size="12" /></button>
                   <button v-if="conn.serverMode" class="btn-ghost icon" title="Refresh databases" @click="ws.loadServerDatabases(conn.id)"><Icon name="refresh" :size="12" /></button>
                   <button class="btn-ghost icon" title="Duplicate" @click="emit('duplicateConnection', conn)"><Icon name="copy" :size="12" /></button>
                   <button class="btn-ghost icon" title="Edit" @click="emit('editConnection', conn, env.id)"><Icon name="pencil" :size="12" /></button>
@@ -345,6 +396,20 @@ const DRIVER_LABEL: Record<string, string> = {
                   placeholder="Filter databases…"
                   @keydown.esc="dbFilter[conn.id] = ''"
                 /></div>
+                <div v-if="newDb.serverId === conn.id" role="treeitem" aria-level="4" aria-label="New database">
+                  <input
+                    v-model="newDb.name"
+                    v-focus
+                    class="input db-filter"
+                    aria-label="New database name"
+                    placeholder="New database name, Enter to create"
+                    :disabled="newDb.busy"
+                    @keydown.enter="createDatabase(conn)"
+                    @keydown.esc="cancelNewDatabase"
+                    @blur="!newDb.name.trim() && cancelNewDatabase()"
+                  />
+                  <div v-if="newDb.error" class="hint-row error">{{ newDb.error }}</div>
+                </div>
                 <div v-if="ws.serverLoading[conn.id] && !ws.serverDatabases[conn.id]" class="hint-row muted">Loading databases…</div>
                 <div
                   v-else-if="ws.serverErrors[conn.id]"
